@@ -11,3 +11,4 @@ wandb/
 *.npz
 .env
 third_party/
+*.log
