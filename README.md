@@ -30,9 +30,38 @@ scripts/   train / eval entry points
 ## Setup
 
 ```bash
-python3.11 -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-python -c "import jax; print(jax.devices())"
+./scripts/fetch_assets.sh                      # Crazyflie model from MuJoCo Menagerie
+python -c "import jax; print(jax.devices())"   # should list the GPU
 ```
+
+## Usage
+
+```bash
+python scripts/inspect_model.py                # Step 1: model facts + hover-thrust sanity check
+python scripts/check_env.py                    # Step 2: env checks + throughput
+python scripts/train.py --name hover_v1        # Step 3: PPO training -> runs/hover_v1/
+MUJOCO_GL=egl python scripts/eval.py runs/hover_v1 --video
+```
+
+Prefix any command with `JAX_PLATFORMS=cpu` to run without a GPU.
+
+## Environment: `CrazyflieHover`
+
+Reach and hold a random target with the Menagerie Crazyflie 2 (27 g).
+
+| | |
+|---|---|
+| Control | 100 Hz policy, 500 Hz physics |
+| Action | collective thrust (hover thrust ± 0.08 N) and body moments, normalized to [-1, 1] |
+| Observation (22) | target − position, linear velocity, rotation matrix, angular velocity, previous action |
+| Reward | exp(−distance / 0.3 m) + uprightness − angular-velocity and action-rate penalties |
+| Termination | tilt > 60°, height < 3 cm, or more than 2 m from the target |
+
+The Menagerie moment actuators (gear 1e-5 N·m) give under 0.5 rad/s² of angular
+acceleration, too little authority to recover from disturbances, so the env raises
+the gear to 1e-3 N·m (about 40 rad/s²). Contacts and fluid forces are disabled; see
+`envs/crazyflie_hover.py` for the reasoning.
 
 The Crazyflie model comes from [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie).

@@ -1,6 +1,10 @@
-jax[cuda12]
-playground
-mujoco
-mediapy
-numpy
-pyyaml
+# Versions this project was developed and tested with.
+jax[cuda12]==0.6.2
+playground==0.1.0
+mujoco==3.17.0
+mujoco-mjx==3.17.0
+brax==0.14.1
+ml_collections==1.1.0
+mediapy==1.2.7
+numpy==2.2.6
+PyYAML==6.0.5

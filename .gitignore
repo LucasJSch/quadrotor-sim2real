@@ -10,3 +10,4 @@ wandb/
 *.mp4
 *.npz
 .env
+third_party/
