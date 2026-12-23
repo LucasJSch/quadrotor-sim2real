@@ -1,0 +1,6 @@
+jax[cuda12]
+playground
+mujoco
+mediapy
+numpy
+pyyaml
