@@ -5,9 +5,17 @@ Control interface (normalized action a in [-1, 1]^4, policy at 1/ctrl_dt Hz):
             actuator range
   a[1:4] -> body moments about x, y, z (actuator ctrl in [-1, 1])
 
-Observation (22 values):
+Observation (25 values; 22 with obs_integral=False):
   target - position (world, 3), linear velocity (world, 3), rotation matrix
-  (body to world, 9), angular velocity (body, 3), previous action (4)
+  (body to world, 9), angular velocity (body, 3), previous action (4),
+  integral of the measured position error (world, 3, normalized to [-1, 1])
+
+  The integral term gives the policy what a PID controller's I-term gives it:
+  a memory of persistent error. Without it a memoryless policy can only push
+  back against a constant wind in proportion to the current offset, so it
+  settles away from the target. The integral accumulates the *noisy* measured
+  error (as a real controller would) and is clipped at integral_limit to stop
+  windup.
 
 Design notes:
   - The Menagerie moment actuators use gear 1e-5 N*m, which at the model's
@@ -17,7 +25,14 @@ Design notes:
   - Contacts are disabled by default: episodes terminate below `min_height`
     anyway, and skipping mesh collision keeps MJX stepping cheap.
   - Fluid forces are disabled (density = viscosity = 0) so the dynamics stay
-    simple and identifiable; wind and drag get added explicitly in Step 4.
+    simple and identifiable; wind is added explicitly as an external force.
+
+Domain randomization (config.dr.enabled):
+  - Model parameters (mass, inertia, thrust and moment gains) are randomized by
+    envs/randomize.py through Brax's randomization_fn.
+  - Per episode, in this env: action delay of 0..dr.max_delay_steps control
+    steps, a constant wind force plus per-step gusts, and Gaussian observation
+    noise. Each is stored in state.info, so evaluation can set exact values.
 """
 
 from typing import Any, Dict, Optional, Union
@@ -54,6 +69,23 @@ def default_config() -> config_dict.ConfigDict:
       max_tilt_cos=0.5,  # terminate when body z axis is >60 deg from vertical
       min_height=0.03,
       max_distance=2.0,
+      # Size of the action-delay ring buffer: the largest delay (in control
+      # steps) that evaluation can apply, independent of the training range.
+      delay_buffer=8,
+      obs_integral=True,
+      integral_limit=0.5,  # m*s, anti-windup clip per axis
+      dr=config_dict.create(
+          enabled=False,
+          max_delay_steps=3,  # 0..30 ms at 100 Hz
+          wind_max=0.04,  # N, ~15% of weight, mostly horizontal
+          gust_std=0.005,  # N, per-step gust noise
+          obs_noise=config_dict.create(
+              pos=0.005,  # m
+              lin_vel=0.02,  # m/s
+              rot=0.01,  # rotation-matrix entries
+              ang_vel=0.05,  # rad/s
+          ),
+      ),
       reward=config_dict.create(
           pos_scale=0.3,  # m, length scale of exp(-dist / scale)
           upright=0.2,
@@ -113,6 +145,12 @@ class CrazyflieHover(mjx_env.MjxEnv):
     self._thrust_range = jp.array(mj_model.actuator_ctrlrange[0])
     self._target_low = jp.array(self._config.target_low)
     self._target_high = jp.array(self._config.target_high)
+    self._body_id = mj_model.body("cf2").id
+    noise = self._config.dr.obs_noise
+    self._obs_noise_std = jp.concatenate([
+        jp.full(3, noise.pos), jp.full(3, noise.lin_vel), jp.full(9, noise.rot),
+        jp.full(3, noise.ang_vel), jp.zeros(4),
+    ])
 
   # --- Playground interface -------------------------------------------------
 
@@ -138,7 +176,7 @@ class CrazyflieHover(mjx_env.MjxEnv):
 
   def reset(self, rng: jax.Array) -> mjx_env.State:
     cfg = self._config
-    rng, k_tgt, k_pos, k_att, k_lv, k_av = jax.random.split(rng, 6)
+    rng, k_tgt, k_pos, k_att, k_lv, k_av, k_dr, k_obs = jax.random.split(rng, 8)
 
     target = jax.random.uniform(
         k_tgt, (3,), minval=self._target_low, maxval=self._target_high
@@ -168,6 +206,9 @@ class CrazyflieHover(mjx_env.MjxEnv):
         "rng": rng,
         "target": target,
         "last_act": jp.zeros(4),
+        "act_buffer": jp.zeros((cfg.delay_buffer, 4)),
+        "int_err": jp.zeros(3),
+        **self._sample_dr(k_dr),
     }
     metrics = {
         "distance": jp.zeros(()),
@@ -179,17 +220,29 @@ class CrazyflieHover(mjx_env.MjxEnv):
         "terminated/floor": jp.zeros(()),
         "terminated/distance": jp.zeros(()),
     }
-    obs = self._get_obs(data, info)
+    obs, _ = self._get_obs(data, info, k_obs, integrate=False)
     return mjx_env.State(data, obs, jp.zeros(()), jp.zeros(()), metrics, info)
 
   def step(self, state: mjx_env.State, action: jax.Array) -> mjx_env.State:
     cfg = self._config
+    info = state.info
+    rng, k_gust, k_obs = jax.random.split(info["rng"], 3)
     action = jp.clip(action, -1.0, 1.0)
+
+    # Action delay: the actuators see the command from `delay` steps ago.
+    buffer = jp.roll(info["act_buffer"], 1, axis=0).at[0].set(action)
+    applied = buffer[info["delay"]]
     thrust = jp.clip(
-        self._hover_thrust + action[0] * cfg.thrust_delta, *self._thrust_range
+        self._hover_thrust + applied[0] * cfg.thrust_delta, *self._thrust_range
     )
-    ctrl = jp.concatenate([thrust[None], action[1:]])
-    data = mjx_env.step(self.mjx_model, state.data, ctrl, self.n_substeps)
+    ctrl = jp.concatenate([thrust[None], applied[1:]])
+
+    # Wind: constant per episode plus per-step gusts, applied at the body CoM.
+    force = info["wind"] + info["gust_std"] * jax.random.normal(k_gust, (3,))
+    data = state.data.replace(
+        xfrc_applied=state.data.xfrc_applied.at[self._body_id, :3].set(force)
+    )
+    data = mjx_env.step(self.mjx_model, data, ctrl, self.n_substeps)
 
     pos = data.qpos[:3]
     rot = _quat_to_mat(data.qpos[3:7])
@@ -212,7 +265,7 @@ class CrazyflieHover(mjx_env.MjxEnv):
     bad = jp.isnan(data.qpos).any() | jp.isnan(data.qvel).any()
     done = (tilt | floor | far | bad).astype(jp.float32)
 
-    info = {**state.info, "last_act": action}
+    info = {**info, "rng": rng, "last_act": action, "act_buffer": buffer}
     metrics = {
         **state.metrics,
         **terms,
@@ -221,14 +274,35 @@ class CrazyflieHover(mjx_env.MjxEnv):
         "terminated/floor": floor.astype(jp.float32),
         "terminated/distance": far.astype(jp.float32),
     }
-    obs = self._get_obs(data, info)
+    obs, int_err = self._get_obs(data, info, k_obs, integrate=True)
+    info = {**info, "int_err": int_err}
     reward = jp.where(bad, 0.0, reward)
     return state.replace(data=data, obs=obs, reward=reward, done=done,
                          metrics=metrics, info=info)
 
   # --- helpers --------------------------------------------------------------
 
-  def _get_obs(self, data: mjx.Data, info: Dict[str, Any]) -> jax.Array:
+  def _sample_dr(self, rng: jax.Array) -> Dict[str, jax.Array]:
+    """Per-episode randomization; all zeros when DR is disabled."""
+    dr = self._config.dr
+    on = 1.0 if dr.enabled else 0.0
+    k_delay, k_dir, k_mag, k_vert = jax.random.split(rng, 4)
+    delay = jax.random.randint(k_delay, (), 0, dr.max_delay_steps + 1)
+    heading = jax.random.uniform(k_dir, (), minval=-jp.pi, maxval=jp.pi)
+    magnitude = jax.random.uniform(k_mag, (), maxval=dr.wind_max)
+    vertical = jax.random.uniform(k_vert, (), minval=-0.25, maxval=0.25)
+    wind = magnitude * jp.array([jp.cos(heading), jp.sin(heading), vertical])
+    return {
+        "delay": (delay * int(on)).astype(jp.int32),
+        "wind": wind * on,
+        "gust_std": jp.asarray(dr.gust_std * on),
+        "obs_noise": jp.asarray(on),
+    }
+
+  def _get_obs(self, data: mjx.Data, info: Dict[str, Any], rng: jax.Array,
+               integrate: bool):
+    """Returns (observation, updated position-error integral)."""
+    cfg = self._config
     rot = _quat_to_mat(data.qpos[3:7])
     obs = jp.concatenate([
         info["target"] - data.qpos[:3],
@@ -237,4 +311,12 @@ class CrazyflieHover(mjx_env.MjxEnv):
         data.qvel[3:6],
         info["last_act"],
     ])
-    return jp.nan_to_num(obs)
+    noise = self._obs_noise_std * jax.random.normal(rng, obs.shape)
+    obs = jp.nan_to_num(obs + info["obs_noise"] * noise)
+    int_err = info["int_err"]
+    if integrate:
+      int_err = jp.clip(int_err + obs[:3] * self.dt,
+                        -cfg.integral_limit, cfg.integral_limit)
+    if cfg.obs_integral:
+      obs = jp.concatenate([obs, int_err / cfg.integral_limit])
+    return obs, int_err

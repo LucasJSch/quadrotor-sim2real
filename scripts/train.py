@@ -6,6 +6,7 @@ commit), metrics.jsonl (one line per evaluation), params.pkl (final policy).
 Usage:
   python scripts/train.py --name hover_v1
   python scripts/train.py --name smoke --num-timesteps 200000 --num-envs 128
+  python scripts/train.py --name hover_dr_v1 --dr    # with domain randomization
 """
 
 import argparse
@@ -25,6 +26,7 @@ from mujoco_playground import wrapper
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from envs import CrazyflieHover, default_config  # noqa: E402
+from envs import randomize  # noqa: E402
 
 PPO_DEFAULTS = dict(
     num_timesteps=20_000_000,
@@ -71,6 +73,10 @@ def main() -> None:
   parser.add_argument("--num-timesteps", type=int, default=PPO_DEFAULTS["num_timesteps"])
   parser.add_argument("--num-envs", type=int, default=PPO_DEFAULTS["num_envs"])
   parser.add_argument("--num-evals", type=int, default=PPO_DEFAULTS["num_evals"])
+  parser.add_argument("--dr", action="store_true",
+                      help="domain randomization: model params, delay, wind, obs noise")
+  parser.add_argument("--no-integral", action="store_true",
+                      help="drop the position-error integral from the observation")
   args = parser.parse_args()
 
   out = REPO / "runs" / args.name
@@ -79,6 +85,8 @@ def main() -> None:
   out.mkdir(parents=True)
 
   env_cfg = default_config()
+  env_cfg.dr.enabled = args.dr
+  env_cfg.obs_integral = not args.no_integral
   env = CrazyflieHover(env_cfg)
   eval_env = CrazyflieHover(env_cfg)
 
@@ -94,6 +102,7 @@ def main() -> None:
       "ppo": ppo_cfg,
       "policy_layers": POLICY_LAYERS,
       "value_layers": VALUE_LAYERS,
+      "model_randomization": randomize.RANGES if args.dr else None,
       "seed": args.seed,
       "git_commit": git_commit(),
       "jax_backend": jax.default_backend(),
@@ -120,6 +129,7 @@ def main() -> None:
       network_factory=make_network_factory(),
       seed=args.seed,
       progress_fn=progress,
+      randomization_fn=randomize.domain_randomize if args.dr else None,
       **ppo_cfg,
   )
   metrics_file.close()

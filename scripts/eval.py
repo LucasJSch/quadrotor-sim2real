@@ -24,10 +24,22 @@ from brax.training.agents.ppo import networks as ppo_networks
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from envs import CrazyflieHover  # noqa: E402
+from envs import CrazyflieHover, default_config  # noqa: E402
 from scripts.train import make_network_factory  # noqa: E402
 
 REACH_RADIUS = 0.10  # m
+
+
+def env_for_run(run: Path) -> CrazyflieHover:
+  """Env matching a run's saved config, with training-time DR turned off.
+
+  Runs from before the integral observation existed have no `obs_integral`
+  key and were trained without it.
+  """
+  saved = json.loads((run / "config.json").read_text())["env_config"]
+  cfg = default_config()
+  cfg.obs_integral = saved.get("obs_integral", False)
+  return CrazyflieHover(cfg)
 
 
 def load_policy(run: Path, env: CrazyflieHover):
@@ -47,7 +59,7 @@ def main() -> None:
   parser.add_argument("--video", action="store_true")
   args = parser.parse_args()
 
-  env = CrazyflieHover()
+  env = env_for_run(args.run)
   policy = load_policy(args.run, env)
   horizon = env._config.episode_length
   last_second = int(round(1.0 / env.dt))
