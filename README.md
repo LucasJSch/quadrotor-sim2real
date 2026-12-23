@@ -65,3 +65,20 @@ the gear to 1e-3 N·m (about 40 rad/s²). Contacts and fluid forces are disabled
 `envs/crazyflie_hover.py` for the reasoning.
 
 The Crazyflie model comes from [MuJoCo Menagerie](https://github.com/google-deepmind/mujoco_menagerie).
+
+## Results
+
+### `hover_v1`: nominal hover, no domain randomization
+
+20M PPO steps, 2,048 parallel envs, seed 0, about 2 minutes on an RTX 4060 Laptop GPU.
+Evaluated on 512 held-out episodes (5 s each) with the deterministic policy:
+
+| Metric | Value |
+|---|---|
+| Early terminations | 0% |
+| Reached within 10 cm | 100% |
+| Median time to reach | 0.56 s |
+| Hover error over the last second (mean / p95) | 1.5 mm / 2.9 mm |
+
+This policy has only seen the nominal model: no mass, thrust, latency or wind
+variation. Step 4 measures how it degrades when those change.
